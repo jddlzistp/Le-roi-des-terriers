@@ -33,6 +33,7 @@ canvas#c{position:fixed;inset:0;width:100%;height:100%;display:block;touch-actio
 #btns{position:absolute;right:calc(10px + var(--sr));bottom:calc(16px + var(--sb));display:grid;grid-template-columns:repeat(2,70px);gap:10px}
 .act{pointer-events:auto;touch-action:none;width:70px;height:70px;border-radius:50%;background:var(--bg);border:2px solid var(--line);color:var(--txt);font-size:10px;font-weight:700;letter-spacing:.03em;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px}
 .act b{font-size:22px;font-weight:400}
+#bDig b{filter:brightness(0) invert(.9) sepia(.4)}
 .act.on{border-color:var(--gold);background:rgba(120,92,30,.85)}
 .act.hint{animation:pulse 1.1s infinite}
 @keyframes pulse{50%{box-shadow:0 0 0 7px rgba(232,185,74,.35);border-color:var(--gold)}}
@@ -147,7 +148,7 @@ try {
 
 /* =================== SAUVEGARDE =================== */
 const KEY = 'roiDesTerriers.v1';
-const fresh = () => ({ xp: 0, bones: 0, items: [], missions: {}, zones: ['jardin'], seen: [], step: 'find', pos: null, turn: 0 });
+const fresh = () => ({ xp: 0, bones: 0, items: [], missions: {}, zones: ['jardin'], ball: null, seen: [], step: 'find', pos: null, turn: 0 });
 let save = fresh();
 try { const s = JSON.parse(localStorage.getItem(KEY)); if (s && typeof s === 'object') save = { ...fresh(), ...s }; } catch (e) {}
 function persist() {
@@ -210,6 +211,17 @@ const SPOTS = [
 const P = { x: 0, z: 10.8, heading: Math.PI, speed: 0, run: false, stamina: 1, busy: null, busyT: 0, flair: 0, idle: 0, anim: 'idle' };
 if (save.pos) { P.x = save.pos.x; P.z = save.pos.z; P.heading = save.pos.h; }
 let camYaw = P.heading, paused = true, started = false, ballGiven = false;
+const BALL_R = .062;
+const B = { vx: 0, vy: 0, vz: 0, y: null };                 // mouvement de la balle posée
+const holdingBall = () => (save.step === 'done' && !save.ball) || (save.step === 'joy' && ballGiven);
+const nearBall = () => save.step === 'done' && save.ball && dist(P.x, P.z, save.ball.x, save.ball.z) < 1.3;
+function dropBall() {
+  const reach = D.face ? D.face.nose.z - .03 : .5;
+  save.ball = { x: P.x + Math.sin(P.heading) * reach, z: P.z + Math.cos(P.heading) * reach };
+  B.y = ground(P.x, P.z) + (D.face ? D.face.nose.y - .045 : .3);
+  B.vx = Math.sin(P.heading) * .7; B.vz = Math.cos(P.heading) * .7; B.vy = .2;
+  persist(); toast('Balle posée. ACTION à côté pour la reprendre.', 2600);
+}
 
 /* =================== RENDU =================== */
 const canvas = $('c');
@@ -553,6 +565,7 @@ function buildMissionObjects() {
   const felt = std({ color: 0xc8d93a, bumpMap: texSoil, bumpScale: 1 });
   mesh(new THREE.SphereGeometry(.085, 24, 18), felt, 0, 0, 0, ball);
   const seam = mesh(new THREE.TorusGeometry(.0855, .006, 6, 40), std({ color: 0xf4f0dc }), 0, 0, 0, ball); seam.rotation.x = 1.1;
+  ball.scale.setScalar(BALL_R / .086);
   scene.add(ball);
 }
 const DN = 220, dirtPos = new Float32Array(DN * 3), dirt = [];
@@ -581,7 +594,7 @@ function updateDirt(dt) {
 /* =================== LE TECKEL =================== */
 const dog = new THREE.Group(), body = new THREE.Group(), fit = new THREE.Group();
 body.rotation.order = 'YXZ'; dog.add(body); body.add(fit); scene.add(dog);
-const D = { mixer: null, actions: {}, current: null, head: [], front: [], rear: [], ears: [], tail: [], saved: new Map(), model: null, length: 1.05 };
+const D = { face: null, mouth: null, mixer: null, actions: {}, current: null, head: [], front: [], rear: [], ears: [], tail: [], saved: new Map(), model: null, length: 1.05 };
 
 async function loadModel(file) {
   const draco = new DRACOLoader().setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/libs/draco/');
@@ -690,108 +703,313 @@ function orientDog() {
   D.front = [limb(true, -1), limb(true, 1)].filter(Boolean);
   D.rear = [limb(false, -1), limb(false, 1)].filter(Boolean);
   if (!D.coated) { dressDog(meshes, size); D.coated = true; }
+  /* gueule : la balle suit ensuite l'os de la tête */
+  const mouth = new THREE.Vector3(D.face.nose.x, D.face.nose.y - .045, D.face.nose.z - .03);
+  D.mouth = D.headBone ? D.headBone.worldToLocal(mouth) : mouth;
   dog.position.copy(savedDog); dog.rotation.y = savedRy; body.rotation.x = savedRx;
 }
 
-/* robe noir et feu + poil dur, barbe et sourcils */
-function tanAmount(u, h, f) {
-  const H = D.headPos, au = Math.abs(u);
+/* ---- robe noir et feu, poil dur, barbe et sourcils ---- */
+function tanAmount(x, y, z, size, face) {
+  const h = y / size.y, f = (z + size.z / 2) / size.z, au = Math.abs(x / (size.x / 2));
+  const { nose: N, eyes } = face;
   const legs = 1 - smooth(.2, .34, h);
-  const muzzle = smooth(H.f + .03, H.f + .08, f) * (1 - smooth(H.h - .04, H.h + .04, h));
   const chest = smooth(.6, .7, f) * (1 - smooth(.3, .46, h)) * (1 - smooth(.45, .7, au));
-  const brow = 1 - smooth(.035, .06, Math.hypot((au - .3) * .22, h - (H.h + .08), f - (H.f + .05)));
-  return clamp(Math.max(legs, muzzle, chest, brow), 0, 1);
+  /* museau : feu sur les côtés et dessous, chanfrein noir */
+  const E = eyes[0];
+  const muzzle = smooth(E.z - .01, E.z + .04, z) * (1 - smooth(N.y - .008, N.y + .022, y)) * smooth(N.y - .2, N.y - .15, y);
+  let brow = 0;
+  for (const e of eyes) brow = Math.max(brow, 1 - smooth(.011, .021, Math.hypot(x - e.x, y - e.y - .021, (z - e.z) * .7)));
+  return clamp(Math.max(legs, chest, muzzle, brow), 0, 1);
 }
+
+/* pose de repos de tous les sommets */
+function restVertices(m) {
+  const p = m.geometry.attributes.position, W = new Float32Array(p.count * 3), v = new THREE.Vector3(), l = new THREE.Vector3();
+  for (let i = 0; i < p.count; i++) { worldVertex(m, i, v, l.fromBufferAttribute(p, i)); W[i * 3] = v.x; W[i * 3 + 1] = v.y; W[i * 3 + 2] = v.z; }
+  return W;
+}
+function findNose(parts, size) {
+  let zMax = -1e9;
+  for (const { W } of parts) for (let i = 0; i < W.length; i += 3) if (W[i + 1] > size.y * .4) zMax = Math.max(zMax, W[i + 2]);
+  const N = { x: 0, y: 0, z: 0 }; let n = 0;
+  for (const { W } of parts) for (let i = 0; i < W.length; i += 3)
+    if (W[i + 1] > size.y * .4 && W[i + 2] > zMax - .012) { N.x += W[i]; N.y += W[i + 1]; N.z += W[i + 2]; n++; }
+  if (!n) return { x: 0, y: size.y * .65, z: size.z / 2 };
+  N.x /= n; N.y /= n; N.z /= n; return N;
+}
+/* lecture de la luminosité de la texture, pour repérer les yeux */
+function lumReader(mat) {
+  const base = mat.color ? Math.pow(Math.max(0, .299 * mat.color.r + .587 * mat.color.g + .114 * mat.color.b), 1 / 2.2) : 1;
+  try {
+    const img = mat.map && mat.map.image;
+    if (!img) return () => base;
+    const c = document.createElement('canvas'), S = 1024; c.width = c.height = S;
+    const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(img, 0, 0, S, S);
+    const d = g.getImageData(0, 0, S, S).data;
+    return (u, v) => {
+      const x = Math.min(S - 1, ((u % 1 + 1) % 1 * S) | 0), y = Math.min(S - 1, ((v % 1 + 1) % 1 * S) | 0), k = (y * S + x) * 4;
+      return (.299 * d[k] + .587 * d[k + 1] + .114 * d[k + 2]) / 255 * base;
+    };
+  } catch (e) { return () => base; }
+}
+/* points répartis sur la surface de la tête (indépendant de la finesse du maillage) */
+function sampleHead(parts, N, count) {
+  const tris = []; let total = 0;
+  for (const part of parts) {
+    const { m, W } = part, ix = m.geometry.index, n = ix ? ix.count : m.geometry.attributes.position.count;
+    for (let t = 0; t + 2 < n; t += 3) {
+      const a = ix ? ix.getX(t) : t, b = ix ? ix.getX(t + 1) : t + 1, c = ix ? ix.getX(t + 2) : t + 2;
+      const cx = (W[a * 3] + W[b * 3] + W[c * 3]) / 3, cy = (W[a * 3 + 1] + W[b * 3 + 1] + W[c * 3 + 1]) / 3, cz = (W[a * 3 + 2] + W[b * 3 + 2] + W[c * 3 + 2]) / 3;
+      if (Math.hypot(cx - N.x, cy - N.y, cz - N.z) > .25) continue;
+      const ux = W[b * 3] - W[a * 3], uy = W[b * 3 + 1] - W[a * 3 + 1], uz = W[b * 3 + 2] - W[a * 3 + 2];
+      const vx = W[c * 3] - W[a * 3], vy = W[c * 3 + 1] - W[a * 3 + 1], vz = W[c * 3 + 2] - W[a * 3 + 2];
+      const area = Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+      if (!(area > 0)) continue;
+      total += area; tris.push({ part, a, b, c, cum: total });
+    }
+  }
+  const out = [];
+  if (!tris.length) return out;
+  for (let s = 0; s < count; s++) {
+    const want = rand() * total; let lo = 0, hi = tris.length - 1;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (tris[mid].cum < want) lo = mid + 1; else hi = mid; }
+    const { part, a, b, c } = tris[lo], W = part.W, uv = part.m.geometry.attributes.uv;
+    let p = rand(), q = rand(); if (p + q > 1) { p = 1 - p; q = 1 - q; }
+    const o = 1 - p - q;
+    out.push({
+      part, i: o >= p && o >= q ? a : (p >= q ? b : c),
+      x: W[a * 3] * o + W[b * 3] * p + W[c * 3] * q,
+      y: W[a * 3 + 1] * o + W[b * 3 + 1] * p + W[c * 3 + 1] * q,
+      z: W[a * 3 + 2] * o + W[b * 3 + 2] * p + W[c * 3 + 2] * q,
+      lum: uv ? part.lum(uv.getX(a) * o + uv.getX(b) * p + uv.getX(c) * q, uv.getY(a) * o + uv.getY(b) * p + uv.getY(c) * q) : part.lum(0, 0),
+    });
+  }
+  return out;
+}
+/* yeux : tache sombre proche de la position attendue, sinon position estimée d'après la truffe */
+function findEyes(samples, N) {
+  const sorted = samples.map(s => s.lum).sort((a, b) => a - b);
+  const limit = Math.min(.27, (sorted[sorted.length >> 1] || .4) * .55);
+  const found = [-1, 1].map(side => {
+    const est = { x: N.x + side * .05, y: N.y + .055, z: N.z - .12 };
+    const dark = samples.filter(s => s.lum < limit && side * (s.x - N.x) > .015 && s.y > N.y + .008 &&
+      Math.hypot(s.x - est.x, s.y - est.y, s.z - est.z) < .065).slice(0, 700);
+    let best = null, bestN = 7;
+    for (const c of dark) {
+      const near = dark.filter(d => Math.hypot(c.x - d.x, c.y - d.y, c.z - d.z) < .012);
+      if (near.length > bestN) { bestN = near.length; best = near; }
+    }
+    if (!best) return null;
+    const e = { x: 0, y: 0, z: 0 };
+    for (const d of best) { e.x += d.x / best.length; e.y += d.y / best.length; e.z += d.z / best.length; }
+    return e;
+  });
+  const ref = found.filter(Boolean);
+  const off = ref.length ? ref.reduce((t, e) => t + Math.abs(e.x - N.x) / ref.length, 0) : .05;
+  let y = ref.length ? ref.reduce((t, e) => t + e.y / ref.length, 0) : N.y + .045;
+  const z = ref.length ? ref.reduce((t, e) => t + e.z / ref.length, 0) : N.z - .12;
+  let top = -1e9;
+  for (const s of samples) if (Math.abs(s.x - N.x) < .02 && Math.abs(s.z - z) < .015) top = Math.max(top, s.y);
+  if (top > -1e8) y = clamp(y, N.y + .012, Math.max(N.y + .012, top - .034));
+  return [-1, 1].map(side => ({ x: N.x + side * off, y, z, side }));
+}
+/* passage du repère monde au repère local d'un sommet (peau animée comprise) */
+function localFrame(m, i, cache) {
+  let f = cache.get(i);
+  if (f) return f;
+  const p = m.geometry.attributes.position, l = new THREE.Vector3().fromBufferAttribute(p, i);
+  const w = worldVertex(m, i, new THREE.Vector3(), l);
+  const e = .01 * (Math.abs(l.x) + Math.abs(l.y) + Math.abs(l.z) + 1), base = new THREE.Vector3();
+  const c = [[e, 0, 0], [0, e, 0], [0, 0, e]].map(o => worldVertex(m, i, new THREE.Vector3(), base.set(l.x + o[0], l.y + o[1], l.z + o[2])).sub(w).divideScalar(e));
+  const J = new THREE.Matrix3().set(c[0].x, c[1].x, c[2].x, c[0].y, c[1].y, c[2].y, c[0].z, c[1].z, c[2].z);
+  f = { l, w, J, inv: new THREE.Matrix3().copy(J).invert() };
+  cache.set(i, f); return f;
+}
+/* assemble des poils en une surface liée au même squelette que le corps */
+function hairBuffer(m) {
+  const geo = m.geometry, gn = geo.attributes.normal, si = geo.attributes.skinIndex, sw = geo.attributes.skinWeight;
+  const skinned = m.isSkinnedMesh && si && sw;
+  const pos = [], col = [], norms = [], idx = [], wgt = [], cache = new Map(), q = new THREE.Vector3();
+  return {
+    frame: i => localFrame(m, i, cache),
+    /* point donné en coordonnées monde de repos */
+    push(i, x, y, z, color) {
+      const f = localFrame(m, i, cache);
+      q.set(x, y, z).sub(f.w).applyMatrix3(f.inv).add(f.l);
+      pos.push(q.x, q.y, q.z); col.push(color[0], color[1], color[2]);
+      norms.push(gn.getX(i), gn.getY(i), gn.getZ(i));
+      if (skinned) { idx.push(si.getX(i), si.getY(i), si.getZ(i), si.getW(i)); wgt.push(sw.getX(i), sw.getY(i), sw.getZ(i), sw.getW(i)); }
+    },
+    build() {
+      if (!pos.length) return;
+      const fg = new THREE.BufferGeometry();
+      fg.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      fg.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+      fg.setAttribute('normal', new THREE.Float32BufferAttribute(norms, 3));
+      const mat = std({ vertexColors: true, side: THREE.DoubleSide, roughness: .7 });
+      let fur;
+      if (skinned) {
+        fg.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(idx, 4));
+        fg.setAttribute('skinWeight', new THREE.Float32BufferAttribute(wgt, 4));
+        fur = new THREE.SkinnedMesh(fg, mat);
+        fur.bind(m.skeleton, m.bindMatrix);
+      } else fur = new THREE.Mesh(fg, mat);
+      fur.position.copy(m.position); fur.quaternion.copy(m.quaternion); fur.scale.copy(m.scale);
+      fur.userData.isFur = true; fur.frustumCulled = false; fur.receiveShadow = true;
+      m.parent.add(fur);
+    }
+  };
+}
+/* un poil courbe et effilé : racine, milieu, pointe */
+function strand(buf, i, root, d1, d2, len, width, c0, c1) {
+  const unit = d => { const n = Math.hypot(d[0], d[1], d[2]) || 1; return [d[0] / n, d[1] / n, d[2] / n]; };
+  const a = unit(d1), b = unit(d2);
+  const mid = [root[0] + a[0] * len * .55, root[1] + a[1] * len * .55, root[2] + a[2] * len * .55];
+  const tip = [mid[0] + b[0] * len * .45, mid[1] + b[1] * len * .45, mid[2] + b[2] * len * .45];
+  /* largeur dans une direction aléatoire perpendiculaire : la touffe reste visible sous tous les angles */
+  const r = [R(-1, 1), R(-1, 1), R(-1, 1)];
+  const s = unit([a[1] * r[2] - a[2] * r[1], a[2] * r[0] - a[0] * r[2], a[0] * r[1] - a[1] * r[0]]);
+  const cm = [(c0[0] + c1[0]) / 2, (c0[1] + c1[1]) / 2, (c0[2] + c1[2]) / 2];
+  const p = (base, k) => [base[0] + s[0] * width * k, base[1] + s[1] * width * k, base[2] + s[2] * width * k];
+  const r0 = p(root, 1), r1 = p(root, -1), m0 = p(mid, .6), m1 = p(mid, -.6);
+  [[r0, c0], [r1, c0], [m0, cm], [r1, c0], [m1, cm], [m0, cm], [m0, cm], [m1, cm], [tip, c1]]
+    .forEach(([v, c]) => buf.push(i, v[0], v[1], v[2], c));
+}
+function addFace(samples, face) {
+  const { nose: N, eyes } = face, E = eyes[0], bufs = new Map();
+  const bufFor = part => { if (!bufs.has(part)) bufs.set(part, hairBuffer(part.m)); return bufs.get(part); };
+  const nrm = new THREE.Vector3();
+  const normal = (buf, s) => { const g = s.part.m.geometry.attributes.normal, f = buf.frame(s.i); return nrm.fromBufferAttribute(g, s.i).applyMatrix3(f.J).normalize(); };
+  const grow = (list, count, make) => {
+    if (!list.length) return;
+    for (let k = 0; k < count; k++) {
+      const s = list[k % list.length];
+      if (!s.part.m.geometry.attributes.normal) continue;
+      const buf = bufFor(s.part), n = normal(buf, s);
+      const root = [s.x + R(-.003, .003), s.y + R(-.003, .003), s.z + R(-.003, .003)];
+      make(buf, s, n, root);
+    }
+  };
+  const tone = (rgb, k) => [rgb[0] * k, rgb[1] * k, rgb[2] * k];
+
+  /* barbe et moustaches : côtés et dessous du museau, plus longues sous le menton */
+  const chin = samples.filter(s => s.z > E.z - .005 && s.z < N.z - .014 && Math.hypot(s.x - N.x, s.y - N.y, s.z - N.z) > .034 && s.y < N.y - .004 && s.y > N.y - .15 && Math.abs(s.x - N.x) < .1);
+  grow(chin, 2200, (buf, s, n, root) => {
+    const depth = clamp((N.y - s.y) / .07, 0, 1), side = Math.sign(s.x - N.x) || 1;
+    const moustache = s.z > N.z - .065 && depth < .55;
+    const len = (moustache ? R(.035, .058) : lerp(.026, .068, depth) * R(.65, 1.3));
+    const d1 = moustache ? [side * .9 + R(-.2, .2), -.2 + R(-.25, .25), -.15 + R(-.3, .3)]
+                         : [n.x * .7 + R(-.25, .25), n.y * .5 - .45 + R(-.2, .2), n.z * .4 - .1 + R(-.25, .25)];
+    const d2 = moustache ? [side * .45, -.85, -.35 + R(-.25, .25)] : [n.x * .2 + R(-.2, .2), -1, -.3 + R(-.25, .25)];
+    const k = R(.7, 1.3), pick = rand();
+    const c0 = pick < .14 ? [.03, .018, .01] : [.13, .058, .019];
+    const c1 = pick < .14 ? [.09, .05, .025] : pick > .8 ? [.46, .34, .2] : [.34, .18, .065];
+    strand(buf, s.i, root, d1, d2, len, .0012, tone(c0, k), tone(c1, k));
+  });
+
+  /* sourcils broussailleux, au-dessus des yeux sans les couvrir */
+  for (const e of eyes) {
+    const zone = samples.filter(s => Math.abs(s.x - e.x) < .03 && s.y - e.y > .012 && s.y - e.y < .03 && Math.abs(s.z - e.z) < .03);
+    grow(zone, 240, (buf, s, n, root) => {
+      const along = clamp((s.z - e.z) / .03, -1, 1);
+      const d1 = [e.side * .45 + n.x * .3 + R(-.25, .25), .45 + n.y * .2 + R(-.2, .2), .65 + along * .2 + R(-.2, .2)];
+      const d2 = [e.side * .75 + R(-.2, .2), -.2 + R(-.2, .2), .55 + R(-.2, .2)];
+      const k = R(.7, 1.3), dark = rand() < .25;
+      strand(buf, s.i, root, d1, d2, R(.028, .048), .001, tone(dark ? [.012, .009, .007] : [.085, .04, .015], k), tone(dark ? [.05, .035, .022] : [.38, .22, .09], k));
+    });
+  }
+  for (const b of bufs.values()) b.build();
+}
+
+/* yeux brun foncé, brillants, posés à la surface et liés à la tête */
+function addEyes(samples, { nose: N, eyes }) {
+  const iris = std({ color: 0x2a1406, roughness: .06, envMapIntensity: 1.8 });
+  const glint = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  for (const e of eyes) {
+    let out = 0;
+    for (const s of samples)
+      if (Math.abs(s.y - e.y) < .009 && Math.abs(s.z - e.z) < .009) out = Math.max(out, e.side * (s.x - N.x));
+    if (!out) out = Math.abs(e.x - N.x);
+    const eye = new THREE.Group();
+    eye.position.set(N.x + e.side * (out - .004), e.y, e.z);
+    const ball = new THREE.Mesh(new THREE.SphereGeometry(.0125, 16, 12), iris);
+    const dot = new THREE.Mesh(new THREE.SphereGeometry(.0028, 8, 6), glint);
+    dot.position.set(e.side * .008, .006, .008);
+    eye.add(ball, dot);
+    eye.traverse(o => o.userData.isFur = true);
+    scene.add(eye);
+    eye.updateMatrixWorld(true);
+    (D.headBone || D.model).attach(eye);
+  }
+}
+
 function dressDog(meshes, size) {
-  const v = new THREE.Vector3(), l = new THREE.Vector3(), nrm = new THREE.Vector3();
-  const total = meshes.reduce((s, m) => s + m.geometry.attributes.position.count, 0);
-  for (const m of meshes) {
-    const geo = m.geometry, p = geo.attributes.position;
+  const parts = meshes.map(m => ({ m, W: restVertices(m), lum: lumReader(Array.isArray(m.material) ? m.material[0] : m.material) }));
+  const nose = findNose(parts, size);
+  const samples = sampleHead(parts, nose, 18000);
+  const face = { nose, eyes: findEyes(samples, nose) };
+  D.face = face;
+  const total = meshes.reduce((t, m) => t + m.geometry.attributes.position.count, 0);
+  for (const { m, W } of parts) {
+    const p = m.geometry.attributes.position;
     m.castShadow = m.receiveShadow = true; m.frustumCulled = false;
     if (p.count < 300) continue;                       // yeux, griffes… : on n'y touche pas
     const tan = new Float32Array(p.count);
-    for (let i = 0; i < p.count; i++) {
-      worldVertex(m, i, v, l.fromBufferAttribute(p, i));
-      tan[i] = tanAmount(v.x / (size.x / 2), v.y / size.y, (v.z + size.z / 2) / size.z);
-    }
-    geo.setAttribute('aTan', new THREE.BufferAttribute(tan, 1));
+    for (let i = 0; i < p.count; i++) tan[i] = tanAmount(W[i * 3], W[i * 3 + 1], W[i * 3 + 2], size, face);
+    m.geometry.setAttribute('aTan', new THREE.BufferAttribute(tan, 1));
+    const tip = new Float32Array(p.count);
+    for (let i = 0; i < p.count; i++) tip[i] = 1 - smooth(.026, .036, Math.hypot(W[i * 3] - nose.x, W[i * 3 + 1] - nose.y, W[i * 3 + 2] - nose.z));
+    m.geometry.setAttribute('aNose', new THREE.BufferAttribute(tip, 1));
     const recolor = mat => {
       const c = mat.clone();
       c.roughness = .85; c.metalness = 0; c.roughnessMap = null; c.metalnessMap = null; c.envMapIntensity = .6;
       if (c.color) c.color.set(0xffffff);
       c.onBeforeCompile = sh => {
-        sh.vertexShader = 'attribute float aTan; varying float vTan;\n' +
-          sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\n vTan=aTan;');
-        sh.fragmentShader = 'varying float vTan;\n' + sh.fragmentShader.replace('#include <color_fragment>',
+        sh.vertexShader = 'attribute float aTan; attribute float aNose; varying float vTan; varying float vNose;\n' +
+          sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\n vTan=aTan; vNose=aNose;');
+        sh.fragmentShader = 'varying float vTan; varying float vNose;\n' + sh.fragmentShader.replace('#include <color_fragment>',
           `#include <color_fragment>
            float lum = dot(diffuseColor.rgb, vec3(.299,.587,.114));
            float detail = clamp(lum/0.14, 0.35, 1.7);
            vec3 coat = mix(vec3(0.020,0.016,0.014), vec3(0.27,0.115,0.032), vTan) * detail;
-           diffuseColor.rgb = mix(diffuseColor.rgb, coat, smoothstep(0.008, 0.03, lum));`);
+           diffuseColor.rgb = mix(diffuseColor.rgb, coat, smoothstep(0.008, 0.03, lum));
+           diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.006,0.005,0.005), vNose);`);
       };
       return c;
     };
     m.material = Array.isArray(m.material) ? m.material.map(recolor) : recolor(m.material);
-    addFur(m, tan, size, Math.round(9000 * p.count / total), v, l, nrm);
+    addFur(m, W, tan, Math.round(9000 * p.count / total), face);
   }
+  try { addFace(samples, face); addEyes(samples, face); } catch (e) { console.warn('Détails du visage indisponibles', e); }
 }
-function addFur(m, tan, size, roots, v, l, nrm) {
-  const geo = m.geometry, p = geo.attributes.position, gn = geo.attributes.normal;
-  if (!gn || roots < 1) return;
-  const si = geo.attributes.skinIndex, sw = geo.attributes.skinWeight, skinned = m.isSkinnedMesh && si && sw;
-  const pos = [], col = [], norms = [], idx = [], wgt = [];
-  const J = new THREE.Matrix3(), inv = new THREE.Matrix3(), base = new THREE.Vector3(), a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
-  const dir = new THREE.Vector3(), side = new THREE.Vector3(), H = D.headPos;
+/* poil ras et rêche sur tout le corps */
+function addFur(m, W, tan, roots, face) {
+  const p = m.geometry.attributes.position;
+  if (!m.geometry.attributes.normal || roots < 1) return;
+  const buf = hairBuffer(m), nrm = new THREE.Vector3(), N = face.nose;
   const step = p.count / roots;
   for (let r = 0; r < roots; r++) {
     const i = Math.min(p.count - 1, Math.floor(r * step + rand() * step));
-    l.fromBufferAttribute(p, i);
-    worldVertex(m, i, v, l);
-    const u = v.x / (size.x / 2), h = v.y / size.y, f = (v.z + size.z / 2) / size.z, au = Math.abs(u);
-    /* zone des yeux et de la truffe laissée nue */
-    if (f > .975 || (au > .2 && f > H.f + .025 && f < H.f + .085 && Math.abs(h - H.h) < .035)) continue;
-    /* matrice locale → monde en pose de repos */
-    const e = .01 * (Math.abs(l.x) + Math.abs(l.y) + Math.abs(l.z) + 1);
-    const cols = [[e, 0, 0], [0, e, 0], [0, 0, e]].map(o => worldVertex(m, i, new THREE.Vector3(), base.set(l.x + o[0], l.y + o[1], l.z + o[2])).sub(v).divideScalar(e));
-    J.set(cols[0].x, cols[1].x, cols[2].x, cols[0].y, cols[1].y, cols[2].y, cols[0].z, cols[1].z, cols[2].z);
-    inv.copy(J).invert();
-    nrm.fromBufferAttribute(gn, i).applyMatrix3(J).normalize();
-    const beard = f > H.f + .07 && h < H.h - .03 && h > .3;
-    const brow = Math.hypot((au - .3) * .22, h - (H.h + .08), f - (H.f + .05)) < .05;
-    let len = .02, strands = 3;
-    if (beard) { len = .062; strands = 6; } else if (brow) { len = .045; strands = 6; } else if (h < .22 || f > H.f) len = .012;
-    for (let s = 0; s < strands; s++) {
-      if (beard) dir.set(nrm.x * .5, -.8, .45); else if (brow) dir.set(nrm.x * .6, .35, .75); else dir.set(nrm.x * .55, nrm.y * .55 - .35, nrm.z * .55 - .8);
-      dir.x += R(-.3, .3); dir.y += R(-.3, .3); dir.z += R(-.3, .3);
-      dir.normalize().multiplyScalar(len * R(.7, 1.35));
-      side.crossVectors(dir, nrm).normalize().multiplyScalar(.0022);
-      const jx = R(-.008, .008), jy = R(-.008, .008), jz = R(-.008, .008);
-      a.set(side.x + jx, side.y + jy, side.z + jz); b.set(-side.x + jx, -side.y + jy, -side.z + jz); c.set(dir.x + jx, dir.y + jy, dir.z + jz);
-      const t = tan[i], shade = R(.6, 1.5), grey = beard ? R(0, .09) : 0;
-      const cr = lerp(.02, .3, t) * shade + grey, cg = lerp(.016, .135, t) * shade + grey, cb = lerp(.014, .04, t) * shade + grey;
-      [a, b, c].forEach(o => {
-        o.applyMatrix3(inv).add(l);
-        pos.push(o.x, o.y, o.z); col.push(cr, cg, cb);
-        norms.push(gn.getX(i), gn.getY(i), gn.getZ(i));
-        if (skinned) { idx.push(si.getX(i), si.getY(i), si.getZ(i), si.getW(i)); wgt.push(sw.getX(i), sw.getY(i), sw.getZ(i), sw.getW(i)); }
-      });
+    const x = W[i * 3], y = W[i * 3 + 1], z = W[i * 3 + 2];
+    const toNose = Math.hypot(x - N.x, y - N.y, z - N.z);
+    if (toNose < .035 || face.eyes.some(e => Math.hypot(x - e.x, y - e.y, z - e.z) < .029)) continue;
+    nrm.fromBufferAttribute(m.geometry.attributes.normal, i).applyMatrix3(buf.frame(i).J).normalize();
+    const len = toNose < .18 ? .011 : .02, t = tan[i];
+    for (let s = 0; s < 3; s++) {
+      const d = [nrm.x * .55 + R(-.3, .3), nrm.y * .55 - .35 + R(-.3, .3), nrm.z * .55 - .8 + R(-.3, .3)];
+      const shade = R(.82, 1.22);
+      const c = [lerp(.02, .3, t) * shade, lerp(.016, .135, t) * shade, lerp(.014, .04, t) * shade];
+      /* un seul triangle par poil : le corps en a des milliers */
+      const k = len * R(.7, 1.35) / (Math.hypot(d[0], d[1], d[2]) || 1);
+      const px = x + R(-.008, .008), py = y + R(-.008, .008), pz = z + R(-.008, .008);
+      let sx = d[1] * nrm.z - d[2] * nrm.y, sy = d[2] * nrm.x - d[0] * nrm.z, sz = d[0] * nrm.y - d[1] * nrm.x;
+      const w = .0022 / (Math.hypot(sx, sy, sz) || 1); sx *= w; sy *= w; sz *= w;
+      buf.push(i, px + sx, py + sy, pz + sz, c); buf.push(i, px - sx, py - sy, pz - sz, c);
+      buf.push(i, px + d[0] * k, py + d[1] * k, pz + d[2] * k, c);
     }
   }
-  const fg = new THREE.BufferGeometry();
-  fg.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  fg.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-  fg.setAttribute('normal', new THREE.Float32BufferAttribute(norms, 3));
-  const mat = std({ vertexColors: true, side: THREE.DoubleSide, roughness: .7 });
-  let fur;
-  if (skinned) {
-    fg.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(idx, 4));
-    fg.setAttribute('skinWeight', new THREE.Float32BufferAttribute(wgt, 4));
-    fur = new THREE.SkinnedMesh(fg, mat);
-    fur.bind(m.skeleton, m.bindMatrix);
-  } else fur = new THREE.Mesh(fg, mat);
-  fur.position.copy(m.position); fur.quaternion.copy(m.quaternion); fur.scale.copy(m.scale);
-  fur.userData.isFur = true; fur.frustumCulled = false;
-  m.parent.add(fur);
+  buf.build();
 }
 
 /* ---- animation ---- */
@@ -831,6 +1049,7 @@ function animateDog(dt, t) {
     if (!moving && !air) clip = 'eat';
   }
   if (P.busy === 'dig') { clip = 'idle'; head = .75; pitch = .2; sink = .035; }
+  if (P.busy === 'take') { clip = 'idle'; head = .9; pitch = .16; }
   if (P.busy === 'discover') { clip = 'idle'; head = .45 + Math.sin(t * 9) * .1; }
   if (P.busy === 'joy') { clip = 'wag'; head = -.35; hop = Math.abs(Math.sin(P.busyT * 7)) * .14; }
   if (P.busy === 'sniffair') { head = -.55; }
@@ -901,6 +1120,8 @@ function doDig() {
 function doAction() {
   if (paused || P.busy) return;
   P.idle = 0;
+  if (holdingBall()) { dropBall(); return; }
+  if (nearBall()) { P.busy = 'take'; P.busyT = 0; P.speed = 0; return; }
   if (save.step === 'pickup') {
     if (dist(P.x, P.z, DIG.x, DIG.z) < 1.3) {
       P.busy = 'joy'; P.busyT = 0; P.speed = 0; P.flair = 0;
@@ -986,11 +1207,11 @@ function openMenu() {
 }
 $('menuBtn').onclick = openMenu;
 $('resume').onclick = closeScreens;
-$('cont').onclick = closeScreens;
+$('cont').onclick = () => { closeScreens(); toast('Ta balle est à toi : LÂCHER pour la poser.', 4000); };
 $('turn').onclick = () => {
   save.turn = (save.turn + 1) % 4;
   const fur = []; D.model.traverse(o => { if (o.userData.isFur) fur.push(o); });
-  fur.forEach(o => { o.parent.remove(o); o.geometry.dispose(); });
+  fur.forEach(o => { o.parent.remove(o); o.geometry?.dispose(); });
   D.coated = false; orientDog(); persist(); closeScreens(); toast('Orientation du chien modifiée.'); };
 $('reset').onclick = () => {
   const b = $('reset');
@@ -1045,6 +1266,9 @@ function update(dt, t) {
       const fx = P.x + Math.sin(P.heading) * .45, fz = P.z + Math.cos(P.heading) * .45;
       throwDirt(fx, fz, P.heading);
       if (P.busyT > 2.6) finishDig();
+    } else if (P.busy === 'take') {
+      if (save.ball && P.busyT > .45) { save.ball = null; persist(); }
+      if (P.busyT > .8) P.busy = null;
     } else if (P.busy === 'joy') { if (P.busyT > 3) { P.busy = null; complete(); } }
     else if (P.busyT > 1.3) P.busy = null;
   }
@@ -1073,13 +1297,6 @@ function update(dt, t) {
   const opened = save.step === 'pickup' || save.step === 'joy' || save.step === 'done';
   hole.visible = opened || (P.busy === 'dig' && toDig < 1.2 && save.step === 'dig');
   hole.scale.setScalar(opened ? 1 : clamp(P.busyT / 2.4, .1, 1));
-  const inMouth = ballGiven && (save.step === 'joy' || save.step === 'done');
-  ball.visible = save.step === 'pickup' || inMouth;
-  if (inMouth) {
-    const hopY = body.position.y;
-    ball.position.set(P.x + Math.sin(P.heading) * .53, ground(P.x, P.z) + (D.size ? D.size.y * (D.headPos.h - .12) : .25) + hopY, P.z + Math.cos(P.heading) * .53);
-  } else ball.position.set(DIG.x, ground(DIG.x, DIG.z) + .09, DIG.z);
-
   /* chien */
   const fy = ground(P.x + Math.sin(P.heading) * .35, P.z + Math.cos(P.heading) * .35);
   const by = ground(P.x - Math.sin(P.heading) * .35, P.z - Math.cos(P.heading) * .35);
@@ -1087,6 +1304,7 @@ function update(dt, t) {
   dog.rotation.y = P.heading;
   body.rotation.x = -Math.atan2(fy - by, .7);
   animateDog(dt, t);
+  updateBall(dt);
   updateDirt(dt);
 
   /* caméra */
@@ -1107,6 +1325,41 @@ function update(dt, t) {
 
   sun.position.set(P.x + 9, 11, P.z + 6); sun.target.position.set(P.x, 0, P.z);
   $('stamFill').style.width = (P.stamina * 100) + '%';
+}
+
+const mouthPos = new THREE.Vector3();
+function updateBall(dt) {
+  const held = holdingBall(), onGround = save.step === 'done' && save.ball;
+  ball.visible = !!(save.step === 'pickup' || held || onGround);
+  if (held && D.mouth) {
+    mouthPos.copy(D.mouth);
+    const anchor = D.headBone || body;
+    anchor.updateWorldMatrix(true, false);
+    ball.position.copy(anchor.localToWorld(mouthPos));
+  } else if (onGround) {
+    const b = save.ball;
+    if (B.y === null) B.y = ground(b.x, b.z) + BALL_R;
+    /* le chien pousse la balle en marchant dessus */
+    if (P.speed > .4 && dist(P.x + Math.sin(P.heading) * .35, P.z + Math.cos(P.heading) * .35, b.x, b.z) < .22) {
+      B.vx = Math.sin(P.heading) * P.speed * 1.15; B.vz = Math.cos(P.heading) * P.speed * 1.15;
+    }
+    B.vy -= 6 * dt; b.x += B.vx * dt; b.z += B.vz * dt; B.y += B.vy * dt;
+    for (const c of COL) {
+      const dx = b.x - c.x, dz = b.z - c.z, d = Math.hypot(dx, dz), min = c.r + BALL_R;
+      if (d < min && d > 1e-4) { b.x = c.x + dx / d * min; b.z = c.z + dz / d * min; B.vx *= .5; B.vz *= .5; }
+    }
+    b.x = clamp(b.x, -HALF + .3, HALF - .3); b.z = clamp(b.z, -HALF + .3, HOUSE.z - .3);
+    const floor = ground(b.x, b.z) + BALL_R;
+    if (B.y <= floor) {
+      B.y = floor; B.vy = B.vy < -.5 ? -B.vy * .45 : 0;
+      const friction = Math.exp(-dt * 2.5); B.vx *= friction; B.vz *= friction;
+    }
+    ball.position.set(b.x, B.y, b.z);
+    ball.rotation.x += B.vz * dt / BALL_R; ball.rotation.z -= B.vx * dt / BALL_R;
+  } else ball.position.set(DIG.x, ground(DIG.x, DIG.z) + BALL_R, DIG.z);
+  /* libellé du bouton selon la situation */
+  const label = held && save.step === 'done' ? '<b>🎾</b>LÂCHER' : nearBall() ? '<b>🎾</b>PRENDRE' : '<b>✋</b>ACTION';
+  if ($('bAct').dataset.label !== label) { $('bAct').dataset.label = label; $('bAct').innerHTML = label; }
 }
 
 function resize() {
@@ -1168,7 +1421,7 @@ async function boot(file) {
 $('pickBtn').onclick = () => $('pick').click();
 $('pick').onchange = e => { const f = e.target.files[0]; if (f) boot(f); };
 /* accès en lecture pour les tests */
-window.__game = { P, get save() { return save; }, get camYaw() { return camYaw; }, get paused() { return paused; }, DIG, KENNEL, TRAIL };
+window.__game = { get ball() { return { held: holdingBall(), ground: save.ball, visible: ball.visible }; }, P, get save() { return save; }, get camYaw() { return camYaw; }, get paused() { return paused; }, DIG, KENNEL, TRAIL };
 boot();
 </script>
 </body>
